@@ -9,8 +9,14 @@ from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.enums import ButtonStyle
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import (
+    CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -32,7 +38,15 @@ from src.rw_client import (
 _MEMBER_STATUSES = {"creator", "administrator", "member", "restricted"}
 _REMNA_USERNAME_MAX_LENGTH = 36
 _SUBSCRIPTION_REVISION_INTERVAL_SECONDS = 24 * 60 * 60
+_CREATE_BROADCAST = "broadcast:create"
+_CANCEL_BROADCAST = "broadcast:cancel"
+_BROADCAST_PROMPT = "ожидаю текст рассылки"
+_BROADCAST_SEND_INTERVAL_SECONDS = 1 / 25
 _LOGGER = logging.getLogger(__name__)
+
+
+class Broadcast(StatesGroup):
+    waiting_for_text = State()
 
 
 def _subscription_expire_at() -> datetime:
@@ -55,7 +69,7 @@ class RemnaTelegramBot:
         self._rw_manager = rw_manager
         validate_token(bot_config.bot_token)
         self._bot = Bot(token=bot_config.bot_token)
-        self._dispatcher = Dispatcher()
+        self._dispatcher = Dispatcher(events_isolation=SimpleEventIsolation())
         self._router = Router()
         self._register_routes()
 
@@ -80,27 +94,124 @@ class RemnaTelegramBot:
     def _register_routes(self) -> None:
         self._router.message.filter(F.chat.type == "private")
         self._router.message.register(self._handle_start, Command("start"))
+        admin = F.from_user.id.in_(self._config.admin_ids)
+        self._router.message.register(self._handle_broadcast, admin, Broadcast.waiting_for_text)
+        self._router.callback_query.register(
+            self._handle_broadcast_button,
+            admin,
+            F.message.chat.type == "private",
+            F.data.in_({_CREATE_BROADCAST, _CANCEL_BROADCAST}),
+        )
 
-    async def _handle_start(self, message: Message) -> None:
+    async def _handle_start(self, message: Message, state: FSMContext) -> None:
         user = self._require_user(message)
+        is_admin = self._is_admin(user.id)
+        if is_admin and await state.get_state() == Broadcast.waiting_for_text.state:
+            await message.answer(_BROADCAST_PROMPT)
+            return
         if not await self._ensure_access(message, user):
             return
         subscription_url = await self._ensure_subscription(user)
-        keyboard_rows = [
-            [InlineKeyboardButton(text="скачать приложение", url=str(self._config.download_url))],
-        ]
-        keyboard = InlineKeyboardMarkup(
-            inline_keyboard=keyboard_rows,
-        )
         await message.answer(
             "1\\. скачай и установи приложение\n"
             "2\\. скопируй и вставь в него ссылку\n\n"
             f"`{self._escape_markdown_code(subscription_url)}`\n\n"
             "3\\. включи vpn \\(обычно – круглой кнопкой\\)",
-            reply_markup=keyboard,
+            reply_markup=self._connection_keyboard(is_admin=is_admin),
             disable_web_page_preview=True,
             parse_mode="MarkdownV2",
         )
+
+    def _connection_keyboard(self, *, is_admin: bool, waiting: bool = False) -> InlineKeyboardMarkup:
+        rows = [[InlineKeyboardButton(text="скачать приложение", url=str(self._config.download_url))]]
+        if is_admin:
+            button = (
+                InlineKeyboardButton(
+                    text="отменить рассылку", callback_data=_CANCEL_BROADCAST, style=ButtonStyle.DANGER,
+                )
+                if waiting else InlineKeyboardButton(
+                    text="создать рассылку", callback_data=_CREATE_BROADCAST, style=ButtonStyle.PRIMARY,
+                )
+            )
+            rows.append([button])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    async def _handle_broadcast_button(self, callback: CallbackQuery, state: FSMContext) -> None:
+        message = callback.message
+        if not isinstance(message, Message):
+            await callback.answer()
+            return
+
+        instruction_id = (await state.get_data()).get("instruction_id")
+        if callback.data == _CREATE_BROADCAST:
+            if instruction_id is not None:
+                await callback.answer(_BROADCAST_PROMPT)
+                return
+            await callback.answer()
+            await message.edit_reply_markup(reply_markup=self._connection_keyboard(is_admin=True, waiting=True))
+            await state.set_data({"instruction_id": message.message_id})
+            await state.set_state(Broadcast.waiting_for_text)
+            await message.answer(_BROADCAST_PROMPT)
+            return
+
+        await callback.answer()
+        await self._restore_broadcast_button(message.chat.id, message.message_id)
+        if instruction_id == message.message_id:
+            await state.clear()
+            await message.answer("Рассылка отменена.")
+
+    async def _restore_broadcast_button(self, chat_id: int, instruction_id: int) -> None:
+        try:
+            await self._bot.edit_message_reply_markup(
+                chat_id=chat_id,
+                message_id=instruction_id,
+                reply_markup=self._connection_keyboard(is_admin=True),
+            )
+        except TelegramAPIError:
+            _LOGGER.exception("Failed to restore broadcast button: chat_id=%s message_id=%s", chat_id, instruction_id)
+
+    async def _handle_broadcast(self, message: Message, state: FSMContext) -> None:
+        if not message.text or not message.text.strip():
+            await message.answer(_BROADCAST_PROMPT)
+            return
+
+        instruction_id = (await state.get_data())["instruction_id"]
+        try:
+            result = await self._broadcast(message)
+        finally:
+            await state.clear()
+            await self._restore_broadcast_button(message.chat.id, instruction_id)
+        await message.answer(result)
+
+    async def _broadcast(self, message: Message) -> str:
+        try:
+            recipient_ids = await self._db.list_chat_member_ids()
+        except Exception:
+            _LOGGER.exception("Failed to load broadcast recipients")
+            return "Не удалось загрузить получателей рассылки."
+
+        sent = failed = 0
+        for tg_id in recipient_ids:
+            try:
+                await self._send_broadcast_message(tg_id, message)
+            except TelegramAPIError:
+                failed += 1
+                _LOGGER.exception("Failed to send broadcast: tg_id=%s", tg_id)
+            else:
+                sent += 1
+            await asyncio.sleep(_BROADCAST_SEND_INTERVAL_SECONDS)
+
+        result = f"количество получателей: {sent}"
+        if failed:
+            result += f"\nОшибок отправки: {failed}."
+        return result
+
+    async def _send_broadcast_message(self, tg_id: int, message: Message) -> None:
+        try:
+            await self._bot.send_message(tg_id, message.text, entities=message.entities)
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after)
+            await self._bot.send_message(tg_id, message.text, entities=message.entities)
 
     async def _sync_user(self, user: TelegramUser) -> None:
         await self._db.upsert_user(
