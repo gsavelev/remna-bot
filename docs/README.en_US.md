@@ -11,11 +11,7 @@ Main features:
 - Enforce membership in a required chat / group
 - Create and re-issue Remnawave subscriptions (`subscription_url`)
 - Run a daily subscription revision: if a user no longer belongs to the required chat, their Remnawave subscription is deleted
-- Let administrators broadcast to users recorded as members of the required chat
-
-### Admin broadcasts
-
-Administrators listed in `TG_ADMIN_IDS` can click **«создать рассылку»** (Create broadcast) below the connection instructions in the `/start` reply. The bot sends the next text message to all users with `is_chat_member = true` in the local database and reports how many messages it sent successfully. Click **«отменить рассылку»** (Cancel broadcast) below the same instructions to exit without sending.
+- Administrators could broadcast to active users
 
 ## Installation and setup
 
