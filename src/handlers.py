@@ -9,11 +9,17 @@ from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     Message,
+    ReplyKeyboardMarkup,
 )
 from aiogram.types import (
     User as TelegramUser,
@@ -32,7 +38,15 @@ from src.rw_client import (
 _MEMBER_STATUSES = {"creator", "administrator", "member", "restricted"}
 _REMNA_USERNAME_MAX_LENGTH = 36
 _SUBSCRIPTION_REVISION_INTERVAL_SECONDS = 24 * 60 * 60
+_CREATE_BROADCAST = "создать рассылку"
+_CANCEL_BROADCAST = "отменить рассылку"
+_BROADCAST_PROMPT = "Отправьте текст рассылки."
+_BROADCAST_SEND_INTERVAL_SECONDS = 1 / 25
 _LOGGER = logging.getLogger(__name__)
+
+
+class Broadcast(StatesGroup):
+    waiting_for_text = State()
 
 
 def _subscription_expire_at() -> datetime:
@@ -55,7 +69,7 @@ class RemnaTelegramBot:
         self._rw_manager = rw_manager
         validate_token(bot_config.bot_token)
         self._bot = Bot(token=bot_config.bot_token)
-        self._dispatcher = Dispatcher()
+        self._dispatcher = Dispatcher(events_isolation=SimpleEventIsolation())
         self._router = Router()
         self._register_routes()
 
@@ -80,9 +94,19 @@ class RemnaTelegramBot:
     def _register_routes(self) -> None:
         self._router.message.filter(F.chat.type == "private")
         self._router.message.register(self._handle_start, Command("start"))
+        admin = F.from_user.id.in_(self._config.admin_ids)
+        self._router.message.register(self._start_broadcast, admin, F.text == _CREATE_BROADCAST)
+        self._router.message.register(self._cancel_broadcast, admin, F.text == _CANCEL_BROADCAST)
+        self._router.message.register(self._handle_broadcast, admin, Broadcast.waiting_for_text)
 
-    async def _handle_start(self, message: Message) -> None:
+    async def _handle_start(self, message: Message, state: FSMContext) -> None:
         user = self._require_user(message)
+        if self._is_admin(user.id):
+            waiting = await state.get_state() == Broadcast.waiting_for_text.state
+            await message.answer(
+                _BROADCAST_PROMPT if waiting else "Меню администратора",
+                reply_markup=self._broadcast_keyboard(waiting=waiting),
+            )
         if not await self._ensure_access(message, user):
             return
         subscription_url = await self._ensure_subscription(user)
@@ -101,6 +125,75 @@ class RemnaTelegramBot:
             disable_web_page_preview=True,
             parse_mode="MarkdownV2",
         )
+
+    @staticmethod
+    def _broadcast_keyboard(*, waiting: bool) -> ReplyKeyboardMarkup:
+        button = _CANCEL_BROADCAST if waiting else _CREATE_BROADCAST
+        return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=button)]], resize_keyboard=True)
+
+    async def _start_broadcast(self, message: Message, state: FSMContext) -> None:
+        await message.answer(_BROADCAST_PROMPT, reply_markup=self._broadcast_keyboard(waiting=True))
+        await state.set_state(Broadcast.waiting_for_text)
+
+    async def _cancel_broadcast(self, message: Message, state: FSMContext) -> None:
+        waiting = await state.get_state() == Broadcast.waiting_for_text.state
+        await state.clear()
+        await message.answer(
+            "Рассылка отменена." if waiting else "Нет рассылки для отмены.",
+            reply_markup=self._broadcast_keyboard(waiting=False),
+        )
+
+    async def _handle_broadcast(self, message: Message, state: FSMContext) -> None:
+        if not message.text or not message.text.strip():
+            await message.answer(_BROADCAST_PROMPT)
+            return
+
+        try:
+            result = await self._broadcast(message)
+        finally:
+            await state.clear()
+        await message.answer(result, reply_markup=self._broadcast_keyboard(waiting=False))
+
+    async def _broadcast(self, message: Message) -> str:
+        try:
+            users = await self._db.list_users_with_subscriptions()
+        except Exception:
+            _LOGGER.exception("Failed to load broadcast recipients")
+            return "Не удалось загрузить список подписчиков. Рассылка не отправлена."
+
+        sent = failed = 0
+        for user in users:
+            if user.subscription is None:
+                continue
+            try:
+                await self._lookup_subscription(user.subscription)
+            except UserNotFoundError:
+                continue
+            except Exception:
+                failed += 1
+                _LOGGER.exception("Failed to check subscription for broadcast: tg_id=%s", user.tg_id)
+                continue
+
+            try:
+                await self._send_broadcast_message(user.tg_id, message)
+            except TelegramAPIError:
+                failed += 1
+                _LOGGER.exception("Failed to send broadcast: tg_id=%s", user.tg_id)
+            else:
+                sent += 1
+            await asyncio.sleep(_BROADCAST_SEND_INTERVAL_SECONDS)
+
+        result = f"Рассылка завершена. Отправлено пользователям: {sent}."
+        if failed:
+            result += f" Ошибок проверки или отправки: {failed}."
+        return result
+
+    async def _send_broadcast_message(self, tg_id: int, message: Message) -> None:
+        try:
+            await self._bot.send_message(tg_id, message.text, entities=message.entities)
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after)
+            await self._bot.send_message(tg_id, message.text, entities=message.entities)
 
     async def _sync_user(self, user: TelegramUser) -> None:
         await self._db.upsert_user(
@@ -200,18 +293,24 @@ class RemnaTelegramBot:
         )
 
     async def _resolve_subscription(self, subscription: Subscription) -> RemnawaveUser:
+        try:
+            remote_user = await self._lookup_subscription(subscription)
+        except UserNotFoundError as exc:
+            if subscription.remnawave_id is not None:
+                raise
+            raise ValueError(
+                f"Cannot migrate subscription for Telegram user {subscription.user_tg_id}: "
+                "saved Remnawave username is missing or renamed; reconcile it manually"
+            ) from exc
+        await self._save_subscription(subscription.user_tg_id, remote_user)
+        return remote_user
+
+    async def _lookup_subscription(self, subscription: Subscription) -> RemnawaveUser:
         if subscription.remnawave_id is None:
-            try:
-                remote_user = await self._rw_manager.get_user_by_username(subscription.username)
-            except UserNotFoundError as exc:
-                raise ValueError(
-                    f"Cannot migrate subscription for Telegram user {subscription.user_tg_id}: "
-                    "saved Remnawave username is missing or renamed; reconcile it manually"
-                ) from exc
+            remote_user = await self._rw_manager.get_user_by_username(subscription.username)
         else:
             remote_user = await self._rw_manager.get_user(subscription.remnawave_id)
         self._verify_subscription_owner(remote_user, subscription.user_tg_id, subscription)
-        await self._save_subscription(subscription.user_tg_id, remote_user)
         return remote_user
 
     async def _is_chat_member(self, tg_user_id: int) -> bool:
