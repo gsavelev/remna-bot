@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
-from aiogram.methods import SendMessage
+from aiogram.methods import EditMessageReplyMarkup, SendMessage
 from aiogram.types import Update
 
 from src.config import TelegramConfig
@@ -30,7 +30,8 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(self.app.close)
         self.app._dispatcher.include_router(self.app._router)
-        self.app._bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="left"))
+        self.app._bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="member"))
+        self.app._ensure_subscription = AsyncMock(return_value="https://example.org/sub/test")
         self.request = AsyncMock()
         self.app._bot.session.make_request = self.request
         self.update_id = 0
@@ -49,11 +50,36 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         })
         await self.app._dispatcher.feed_update(self.app._bot, update)
 
+    async def press(self, data, *, message_id=100, user_id=1, private=True):
+        self.update_id += 1
+        update = Update.model_validate({
+            "update_id": self.update_id,
+            "callback_query": {
+                "id": str(self.update_id),
+                "chat_instance": "test",
+                "from": {"id": user_id, "is_bot": False, "first_name": "Test"},
+                "data": data,
+                "message": {
+                    "message_id": message_id,
+                    "date": 1,
+                    "chat": {"id": user_id if private else -10, "type": "private" if private else "group"},
+                    "text": "Инструкция по подключению",
+                },
+            },
+        })
+        await self.app._dispatcher.feed_update(self.app._bot, update)
+
     def outbound(self):
         return [call.args[1] for call in self.request.await_args_list if isinstance(call.args[1], SendMessage)]
 
-    def assert_keyboard(self, message, label):
-        self.assertEqual(message.reply_markup.keyboard[0][0].text, label)
+    def edits(self):
+        return [call.args[1] for call in self.request.await_args_list if isinstance(call.args[1], EditMessageReplyMarkup)]
+
+    def assert_keyboard(self, message, label, *, style=None):
+        download, broadcast = message.reply_markup.inline_keyboard
+        self.assertEqual(download[0].text, "скачать приложение")
+        self.assertEqual(broadcast[0].text, label)
+        self.assertEqual(broadcast[0].style, style)
 
     async def state(self):
         return await self.app._dispatcher.fsm.get_context(bot=self.app._bot, chat_id=1, user_id=1).get_state()
@@ -69,24 +95,31 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_admin_in_private_chat_can_start_and_cancel(self):
         await self.message("/start", user_id=2)
-        self.assertEqual([msg.text for msg in self.outbound()], ["denied"])
+        self.assertEqual(len(self.outbound()), 1)
+        self.assertEqual(len(self.outbound()[0].reply_markup.inline_keyboard), 1)
         self.request.reset_mock()
-        await self.message("создать рассылку", user_id=2)
-        await self.message("создать рассылку", private=False)
+        await self.press("broadcast:create", user_id=2)
+        await self.press("broadcast:create", private=False)
         self.request.assert_not_awaited()
 
         await self.message("/start")
-        self.assert_keyboard(self.outbound()[0], "создать рассылку")
-        await self.message("создать рассылку")
-        self.assert_keyboard(self.outbound()[-1], "отменить рассылку")
+        self.assertEqual(len(self.outbound()), 1)
+        instruction = self.outbound()[0]
+        self.assertIn("https://example.org/sub/test", instruction.text)
+        self.assert_keyboard(instruction, "создать рассылку", style="primary")
+        await self.press("broadcast:create")
+        self.assert_keyboard(self.edits()[-1], "отменить рассылку")
+        self.assertEqual(self.outbound()[-1].text, "ожидаю текст рассылки")
         self.assertEqual(await self.state(), Broadcast.waiting_for_text.state)
 
         await self.message()
-        await self.message("отменить рассылку", user_id=2)
+        await self.message("/start")
+        await self.press("broadcast:cancel", user_id=2)
         self.assertEqual(await self.state(), Broadcast.waiting_for_text.state)
-        await self.message("отменить рассылку")
+        await self.press("broadcast:cancel")
         self.assertEqual(self.outbound()[-1].text, "Рассылка отменена.")
-        self.assert_keyboard(self.outbound()[-1], "создать рассылку")
+        self.assert_keyboard(self.edits()[-1], "создать рассылку", style="primary")
+        self.assertEqual([(e.chat_id, e.message_id) for e in self.edits()], [(1, 100), (1, 100)])
         self.assertIsNone(await self.state())
 
         count = len(self.outbound())
@@ -103,6 +136,8 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         seen = set()
 
         async def send(bot, method, timeout=None):
+            if not isinstance(method, SendMessage):
+                return
             if method.chat_id == 2 and 2 not in seen:
                 seen.add(2)
                 raise TelegramRetryAfter(method=method, message="Retry", retry_after=0)
@@ -110,7 +145,7 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
                 raise TelegramForbiddenError(method=method, message="Bot blocked")
 
         self.request.side_effect = send
-        await self.message("создать рассылку")
+        await self.press("broadcast:create")
         with self.assertLogs("src.handlers", level="ERROR"):
             await asyncio.gather(self.message("Новости"), self.message("Следующее сообщение"))
 
@@ -121,20 +156,20 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
             [(2, "Новости"), (2, "Новости"), (4, "Новости"), (5, "Новости")],
         )
         report = self.outbound()[-1]
-        self.assertIn("Отправлено пользователям: 2.", report.text)
-        self.assertIn("Ошибок отправки: 1.", report.text)
-        self.assert_keyboard(report, "создать рассылку")
+        self.assertEqual(report.text, "количество получателей: 2\nОшибок отправки: 1.")
+        self.assert_keyboard(self.edits()[-1], "создать рассылку", style="primary")
+        self.assertEqual([(e.chat_id, e.message_id) for e in self.edits()], [(1, 100), (1, 100)])
         self.assertIsNone(await self.state())
 
     async def test_database_failure_restores_create_button(self):
-        await self.message("создать рассылку")
+        await self.press("broadcast:create")
         with (
             patch.object(self.db, "list_chat_member_ids", side_effect=RuntimeError("offline")),
             self.assertLogs("src.handlers", level="ERROR"),
         ):
             await self.message("Новости")
         self.assertIn("Не удалось загрузить получателей рассылки", self.outbound()[-1].text)
-        self.assert_keyboard(self.outbound()[-1], "создать рассылку")
+        self.assert_keyboard(self.edits()[-1], "создать рассылку", style="primary")
         self.assertIsNone(await self.state())
 
 
