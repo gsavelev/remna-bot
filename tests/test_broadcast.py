@@ -108,7 +108,7 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://example.org/sub/test", instruction.text)
         self.assert_keyboard(instruction, "создать рассылку", style="primary")
         await self.press("broadcast:create")
-        self.assert_keyboard(self.edits()[-1], "отменить рассылку")
+        self.assert_keyboard(self.edits()[-1], "отменить рассылку", style="danger")
         self.assertEqual(self.outbound()[-1].text, "ожидаю текст рассылки")
         self.assertEqual(await self.state(), Broadcast.waiting_for_text.state)
 

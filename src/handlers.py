@@ -126,7 +126,9 @@ class RemnaTelegramBot:
         rows = [[InlineKeyboardButton(text="скачать приложение", url=str(self._config.download_url))]]
         if is_admin:
             button = (
-                InlineKeyboardButton(text="отменить рассылку", callback_data=_CANCEL_BROADCAST)
+                InlineKeyboardButton(
+                    text="отменить рассылку", callback_data=_CANCEL_BROADCAST, style=ButtonStyle.DANGER,
+                )
                 if waiting else InlineKeyboardButton(
                     text="создать рассылку", callback_data=_CREATE_BROADCAST, style=ButtonStyle.PRIMARY,
                 )
