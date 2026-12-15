@@ -164,6 +164,11 @@ class Database:
             )
             return list(users)
 
+    async def list_chat_member_ids(self) -> list[int]:
+        async with self._session_factory() as session:
+            ids = await session.scalars(select(User.tg_id).where(User.is_chat_member.is_(True)))
+            return list(ids)
+
     async def upsert_subscription(
         self,
         *,

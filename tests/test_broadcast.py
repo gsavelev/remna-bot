@@ -12,7 +12,6 @@ from aiogram.types import Update
 from src.config import TelegramConfig
 from src.database import Database
 from src.handlers import Broadcast, RemnaTelegramBot
-from src.rw_client import RemnawaveUser, UserNotFoundError
 
 
 class BroadcastTests(unittest.IsolatedAsyncioTestCase):
@@ -59,8 +58,10 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
     async def state(self):
         return await self.app._dispatcher.fsm.get_context(bot=self.app._bot, chat_id=1, user_id=1).get_state()
 
-    async def add_user(self, tg_id, *, subscribed=True):
-        await self.db.upsert_user(tg_id=tg_id, tg_username=None, tg_name="Test", is_chat_member=True, is_admin=False)
+    async def add_user(self, tg_id, *, is_chat_member=True, subscribed=True):
+        await self.db.upsert_user(
+            tg_id=tg_id, tg_username=None, tg_name="Test", is_chat_member=is_chat_member, is_admin=False,
+        )
         if subscribed:
             await self.db.upsert_subscription(
                 user_tg_id=tg_id, remnawave_id=tg_id, username=f"user_{tg_id}", path=f"/sub/{tg_id}",
@@ -93,19 +94,11 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.outbound()), count)
         self.manager.get_user.assert_not_awaited()
 
-    async def test_sends_once_to_existing_subscriptions_and_reports_successes(self):
-        for tg_id in (2, 3, 4):
-            await self.add_user(tg_id)
+    async def test_sends_once_to_chat_members_and_reports_successes(self):
+        await self.add_user(2)
+        await self.add_user(3, is_chat_member=False)
+        await self.add_user(4)
         await self.add_user(5, subscribed=False)
-
-        # Subscription existence is sufficient, even when its panel status is disabled.
-        def get_user(tg_id):
-            if tg_id == 3:
-                raise UserNotFoundError()
-            return RemnawaveUser.model_validate({
-                "id": tg_id, "telegramId": tg_id, "username": f"user_{tg_id}",
-                "subscriptionUrl": f"https://example.org/sub/{tg_id}", "status": "DISABLED",
-            })
 
         seen = set()
 
@@ -116,31 +109,31 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
             if method.chat_id == 4:
                 raise TelegramForbiddenError(method=method, message="Bot blocked")
 
-        self.manager.get_user.side_effect = get_user
         self.request.side_effect = send
         await self.message("создать рассылку")
         with self.assertLogs("src.handlers", level="ERROR"):
             await asyncio.gather(self.message("Новости"), self.message("Следующее сообщение"))
 
-        self.assertCountEqual([call.args[0] for call in self.manager.get_user.await_args_list], [2, 3, 4])
+        self.manager.get_user.assert_not_awaited()
+        self.manager.get_user_by_username.assert_not_awaited()
         self.assertCountEqual(
             [(msg.chat_id, msg.text) for msg in self.outbound() if msg.chat_id != 1],
-            [(2, "Новости"), (2, "Новости"), (4, "Новости")],
+            [(2, "Новости"), (2, "Новости"), (4, "Новости"), (5, "Новости")],
         )
         report = self.outbound()[-1]
-        self.assertIn("Отправлено пользователям: 1.", report.text)
-        self.assertIn("Ошибок проверки или отправки: 1.", report.text)
+        self.assertIn("Отправлено пользователям: 2.", report.text)
+        self.assertIn("Ошибок отправки: 1.", report.text)
         self.assert_keyboard(report, "создать рассылку")
         self.assertIsNone(await self.state())
 
     async def test_database_failure_restores_create_button(self):
         await self.message("создать рассылку")
         with (
-            patch.object(self.db, "list_users_with_subscriptions", side_effect=RuntimeError("offline")),
+            patch.object(self.db, "list_chat_member_ids", side_effect=RuntimeError("offline")),
             self.assertLogs("src.handlers", level="ERROR"),
         ):
             await self.message("Новости")
-        self.assertIn("Не удалось загрузить список подписчиков", self.outbound()[-1].text)
+        self.assertIn("Не удалось загрузить получателей рассылки", self.outbound()[-1].text)
         self.assert_keyboard(self.outbound()[-1], "создать рассылку")
         self.assertIsNone(await self.state())
 

@@ -156,36 +156,25 @@ class RemnaTelegramBot:
 
     async def _broadcast(self, message: Message) -> str:
         try:
-            users = await self._db.list_users_with_subscriptions()
+            recipient_ids = await self._db.list_chat_member_ids()
         except Exception:
             _LOGGER.exception("Failed to load broadcast recipients")
-            return "Не удалось загрузить список подписчиков. Рассылка не отправлена."
+            return "Не удалось загрузить получателей рассылки."
 
         sent = failed = 0
-        for user in users:
-            if user.subscription is None:
-                continue
+        for tg_id in recipient_ids:
             try:
-                await self._lookup_subscription(user.subscription)
-            except UserNotFoundError:
-                continue
-            except Exception:
-                failed += 1
-                _LOGGER.exception("Failed to check subscription for broadcast: tg_id=%s", user.tg_id)
-                continue
-
-            try:
-                await self._send_broadcast_message(user.tg_id, message)
+                await self._send_broadcast_message(tg_id, message)
             except TelegramAPIError:
                 failed += 1
-                _LOGGER.exception("Failed to send broadcast: tg_id=%s", user.tg_id)
+                _LOGGER.exception("Failed to send broadcast: tg_id=%s", tg_id)
             else:
                 sent += 1
             await asyncio.sleep(_BROADCAST_SEND_INTERVAL_SECONDS)
 
         result = f"Рассылка завершена. Отправлено пользователям: {sent}."
         if failed:
-            result += f" Ошибок проверки или отправки: {failed}."
+            result += f" Ошибок отправки: {failed}."
         return result
 
     async def _send_broadcast_message(self, tg_id: int, message: Message) -> None:
@@ -293,24 +282,18 @@ class RemnaTelegramBot:
         )
 
     async def _resolve_subscription(self, subscription: Subscription) -> RemnawaveUser:
-        try:
-            remote_user = await self._lookup_subscription(subscription)
-        except UserNotFoundError as exc:
-            if subscription.remnawave_id is not None:
-                raise
-            raise ValueError(
-                f"Cannot migrate subscription for Telegram user {subscription.user_tg_id}: "
-                "saved Remnawave username is missing or renamed; reconcile it manually"
-            ) from exc
-        await self._save_subscription(subscription.user_tg_id, remote_user)
-        return remote_user
-
-    async def _lookup_subscription(self, subscription: Subscription) -> RemnawaveUser:
         if subscription.remnawave_id is None:
-            remote_user = await self._rw_manager.get_user_by_username(subscription.username)
+            try:
+                remote_user = await self._rw_manager.get_user_by_username(subscription.username)
+            except UserNotFoundError as exc:
+                raise ValueError(
+                    f"Cannot migrate subscription for Telegram user {subscription.user_tg_id}: "
+                    "saved Remnawave username is missing or renamed; reconcile it manually"
+                ) from exc
         else:
             remote_user = await self._rw_manager.get_user(subscription.remnawave_id)
         self._verify_subscription_owner(remote_user, subscription.user_tg_id, subscription)
+        await self._save_subscription(subscription.user_tg_id, remote_user)
         return remote_user
 
     async def _is_chat_member(self, tg_user_id: int) -> bool:
